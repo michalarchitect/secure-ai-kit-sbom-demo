@@ -1,5 +1,6 @@
-# Example GitHub Actions workflow: SBOM lifecycle for a release.
-# Copied unchanged from secure-ai-development-kit examples/sbom/ (v0.5.0) to test it in action.
+# Example GitHub Actions workflow: SBOM lifecycle for a release (Python project).
+# Copied from secure-ai-development-kit examples/sbom/ to test it in action.
+# syft.yaml is in the repository root and enrich_sbom.py in scripts/.
 # This demo repository runs it on every release and on manual dispatch.
 #
 # Phases follow the ENISA Technical Advisory for Software Bill of Materials
@@ -46,13 +47,33 @@ jobs:
               -czf "$ARTIFACT" --exclude=dist --exclude=.git .
 
       # 2. Generate (ENISA 2.2.1: generation from build inputs, not by hand).
+      #    syft.yaml excludes .github/ so CI actions are not listed as product components.
       - name: Generate SBOM (Syft, CycloneDX JSON)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
+          config: syft.yaml
           format: cyclonedx-json
           output-file: ${{ env.SBOM }}
           upload-artifact: false
+
+      # 2a. Collect package data from the locked requirements (hashes required, wheels only).
+      - name: Collect package data (pip)
+        run: |
+          python3 -m venv .sbom/venv
+          .sbom/venv/bin/pip download -q --require-hashes --only-binary=:all: --no-deps -d .sbom/wheels -r requirements.txt
+          .sbom/venv/bin/pip install -q --dry-run --ignore-installed --require-hashes --only-binary=:all: --report .sbom/pip-report.json -r requirements.txt
+
+      # 2b. Fill required fields from that data: creators, licences, SHA-512, source and download
+      #     URLs, BSI properties, dependency graph. Gaps go to sbom-known-unknowns.txt (ENISA 4.1.2).
+      - name: Enrich SBOM with required fields
+        run: |
+          python3 -I scripts/enrich_sbom.py --sbom "$SBOM" --pip-report .sbom/pip-report.json \
+            --wheels .sbom/wheels --requirements requirements.txt \
+            --author-name "${{ github.repository_owner }}" \
+            --author-url "${{ github.server_url }}/${{ github.repository }}" \
+            --component-name "${{ github.event.repository.name }}" --component-version "${{ github.ref_name }}"
+          cat sbom-known-unknowns.txt
 
       # 3. Validate against the CycloneDX schema (ENISA 2.2.2, 4.1.2 "validation checkpoints").
       - name: Validate SBOM schema (CycloneDX CLI)
@@ -104,4 +125,5 @@ jobs:
             sbom-bsi-report.txt
             sbom-score.txt
             artifact.sha256
+            sbom-known-unknowns.txt
           retention-days: 90
