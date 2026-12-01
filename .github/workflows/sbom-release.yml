@@ -33,6 +33,7 @@ jobs:
     env:
       ARTIFACT: dist/app.tar.gz
       SBOM: sbom.cdx.json
+      PRODUCT_LICENSE: Apache-2.0  # replace with your product's SPDX licence identifier or expression
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,7 +73,10 @@ jobs:
             --wheels .sbom/wheels --requirements requirements.txt \
             --author-name "${{ github.repository_owner }}" \
             --author-url "${{ github.server_url }}/${{ github.repository }}" \
-            --component-name "${{ github.event.repository.name }}" --component-version "${{ github.ref_name }}"
+            --component-name "${{ github.event.repository.name }}" --component-version "${{ github.ref_name }}" \
+            --component-license "$PRODUCT_LICENSE" \
+            --component-purl "pkg:github/${{ github.repository }}@${{ github.sha }}" \
+            --artifact "$ARTIFACT"
           cat sbom-known-unknowns.txt
 
       # 3. Validate against the CycloneDX schema (ENISA 2.2.2, 4.1.2 "validation checkpoints").
