@@ -54,6 +54,10 @@ def parse_args():
     p.add_argument("--author-url", required=True)
     p.add_argument("--component-name", required=True)
     p.add_argument("--component-version", required=True)
+    p.add_argument("--component-license", help="SPDX id or expression of the product itself")
+    p.add_argument("--component-purl", help="package URL of the product, e.g. pkg:github/OWNER/REPO@SHA")
+    p.add_argument("--artifact", help="path to the built artifact the SBOM describes")
+    p.add_argument("--artifact-url", help="URL where that artifact is published, if any")
     p.add_argument("--known-unknowns", default="sbom-known-unknowns.txt")
     return p.parse_args()
 
@@ -73,17 +77,17 @@ def top_level(requirements):
 def licence_of(meta):
     expr = (meta.get("license_expression") or "").strip()
     if expr:
-        return {"expression": expr}, None
+        return {"expression": expr, "acknowledgement": "declared"}, None
     lic = (meta.get("license") or "").strip()
     if lic in SPDX_IDS:
-        return {"license": {"id": lic}}, None
+        return {"license": {"id": lic, "acknowledgement": "declared"}}, None
     classifiers = [c for c in meta.get("classifier", []) if c.startswith("License ::")]
     mapped = {CLASSIFIER_TO_SPDX[c] for c in classifiers if c in CLASSIFIER_TO_SPDX}
     unmapped = [c for c in classifiers if c not in CLASSIFIER_TO_SPDX]
     if len(mapped) == 1 and not unmapped:
-        return {"license": {"id": mapped.pop()}}, None
+        return {"license": {"id": mapped.pop(), "acknowledgement": "declared"}}, None
     text = lic or "; ".join(classifiers) or "not declared"
-    return {"license": {"name": text[:200]}}, f"licence not machine-identifiable ({text[:80]})"
+    return {"license": {"name": text[:200], "acknowledgement": "declared"}}, f"licence not machine-identifiable ({text[:80]})"
 
 
 def source_url(meta):
@@ -115,12 +119,44 @@ def main():
         meta = item.get("metadata", {})
         installs[(norm(meta.get("name", "")), meta.get("version"))] = item
 
+    # Manifest files (e.g. requirements.txt) that some generators list as "file" components
+    # describe the build, not the product: keep them out of the component list.
+    dropped = {c.get("bom-ref") for c in sbom.get("components", []) if c.get("type") == "file"}
+    sbom["components"] = [c for c in sbom.get("components", []) if c.get("type") != "file"]
+
     md = sbom.setdefault("metadata", {})
     md["manufacturer"] = {"name": a.author_name, "url": [a.author_url]}
     md["authors"] = [{"name": a.author_name}]
     root = md.setdefault("component", {"type": "application"})
     root.update({"type": "application", "name": a.component_name, "version": a.component_version})
     root_ref = root.setdefault("bom-ref", "root-component")
+    root["supplier"] = {"name": a.author_name, "url": [a.author_url]}
+    root_refs = [{"type": "vcs", "url": a.author_url}]
+    root_props = []
+    if a.component_purl:
+        root["purl"] = a.component_purl
+    if a.component_license:
+        root["licenses"] = [{"expression": a.component_license, "acknowledgement": "declared"}]
+    else:
+        unknowns.append("product: licence not given (--component-license)")
+    if a.artifact and pathlib.Path(a.artifact).is_file():
+        art = pathlib.Path(a.artifact)
+        data = art.read_bytes()
+        dist = {"type": "distribution", "url": a.artifact_url or a.author_url,
+                "hashes": [{"alg": "SHA-512", "content": hashlib.sha512(data).hexdigest()},
+                           {"alg": "SHA-256", "content": hashlib.sha256(data).hexdigest()}]}
+        root_refs.append(dist)
+        if not a.artifact_url:
+            unknowns.append("product: artifact not published yet; distribution URL points to the repository")
+        archive = zipfile.is_zipfile(art) or art.name.endswith((".tar.gz", ".tgz", ".zip", ".whl"))
+        root_props = [{"name": "bsi:component:filename", "value": art.name},
+                      {"name": "bsi:component:executable", "value": "non-executable" if archive else "executable"},
+                      {"name": "bsi:component:archive", "value": "archive" if archive else "no archive"},
+                      {"name": "bsi:component:structured", "value": "structured" if archive else "unstructured"}]
+    else:
+        unknowns.append("product: built artifact not given (--artifact); no deployable hash")
+    root["externalReferences"] = root_refs
+    root["properties"] = [p for p in root.get("properties", []) if not p.get("name", "").startswith("bsi:component:")] + root_props
 
     ref_by_name = {}
     for comp in sbom.get("components", []):
@@ -186,7 +222,10 @@ def main():
         deps[ref_by_name[name]] = needs
     for ref in ref_by_name.values():
         deps.setdefault(ref, [])
-    sbom["dependencies"] = [{"ref": r, "dependsOn": d} for r, d in deps.items()]
+    sbom["dependencies"] = [{"ref": r, "dependsOn": [x for x in d if x not in dropped]}
+                            for r, d in deps.items() if r not in dropped]
+    unknowns.append("all components: licences are as declared in package metadata; no concluded licence (needs human review)")
+    unknowns.append("all components: no source code hash (BSI optional field)")
 
     pathlib.Path(a.sbom).write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
     pathlib.Path(a.known_unknowns).write_text(
