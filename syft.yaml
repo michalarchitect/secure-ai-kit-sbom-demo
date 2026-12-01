@@ -1,0 +1,6 @@
+# Syft configuration for the example workflow (copy to the repository root).
+# Keeps build tooling and working directories out of the product SBOM.
+exclude:
+  - "./.github/**"
+  - "./.sbom/**"
+  - "./dist/**"
