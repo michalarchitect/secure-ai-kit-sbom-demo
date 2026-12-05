@@ -9,7 +9,10 @@
 #
 # Supply-chain rules applied here (see skills/secure-dependencies):
 # - every action is pinned to a full commit SHA (tag in the comment);
-# - every downloaded tool is checked against the SHA-256 published with its release;
+# - every tool this workflow downloads itself is checked against the SHA-256 published with
+#   its release; Syft, Grype and the vulnerability database are fetched by the pinned Anchore
+#   actions, so their integrity rests on those actions (pin syft-version/grype-version if needed);
+# - GitHub context values reach scripts only through env variables (no ${{ }} inside run:);
 # - permissions are minimal and granted per job.
 # Versions checked on 2026-12-01. Update the SHAs deliberately, never to "latest".
 
@@ -67,16 +70,23 @@ jobs:
 
       # 2b. Fill required fields from that data: creators, licences, SHA-512, source and download
       #     URLs, BSI properties, dependency graph. Gaps go to sbom-known-unknowns.txt (ENISA 4.1.2).
+      #     GitHub context values go through env, never straight into the script: a tag or branch
+      #     name can contain shell syntax (script injection; see GitHub Docs on secure use of Actions).
       - name: Enrich SBOM with required fields
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REF_NAME: ${{ github.ref_name }}
+          PURL: pkg:github/${{ github.repository }}@${{ github.sha }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
         run: |
           python3 -I scripts/enrich_sbom.py --sbom "$SBOM" --pip-report .sbom/pip-report.json \
             --wheels .sbom/wheels --requirements requirements.txt \
-            --author-name "${{ github.repository_owner }}" \
-            --author-url "${{ github.server_url }}/${{ github.repository }}" \
-            --component-name "${{ github.event.repository.name }}" --component-version "${{ github.ref_name }}" \
-            --component-license "$PRODUCT_LICENSE" \
-            --component-purl "pkg:github/${{ github.repository }}@${{ github.sha }}" \
-            --artifact "$ARTIFACT"
+            --author-name "$OWNER" --author-url "$REPO_URL" \
+            --component-name "$REPO_NAME" --component-version "$REF_NAME" \
+            --component-license "$PRODUCT_LICENSE" --component-purl "$PURL" \
+            --artifact "$ARTIFACT" ${RELEASE_URL:+--artifact-url "$RELEASE_URL"}
           cat sbom-known-unknowns.txt
 
       # 3. Validate against the CycloneDX schema (ENISA 2.2.2, 4.1.2 "validation checkpoints").
