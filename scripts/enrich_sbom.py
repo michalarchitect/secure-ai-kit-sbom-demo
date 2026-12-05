@@ -13,7 +13,8 @@ Inputs come only from the build itself, never from guesses:
 What it adds, per CycloneDX field names read by BSI TR-03183-2 checkers such as sbomqs:
   metadata.manufacturer (SBOM creator), metadata.component name/version,
   component authors (creator e-mail from package metadata), licences (SPDX id only when unambiguous),
-  externalReferences "distribution" with the download URL and a SHA-512 of the downloaded file,
+  externalReferences "distribution" with the download URL and a SHA-512 of the downloaded file
+  (for the product only when --artifact-url is given; otherwise its hashes go on the component),
   externalReferences "vcs" (source URL from package metadata), properties bsi:component:filename /
   executable / archive / structured, and the dependency graph.
 
@@ -142,12 +143,14 @@ def main():
     if a.artifact and pathlib.Path(a.artifact).is_file():
         art = pathlib.Path(a.artifact)
         data = art.read_bytes()
-        dist = {"type": "distribution", "url": a.artifact_url or a.author_url,
-                "hashes": [{"alg": "SHA-512", "content": hashlib.sha512(data).hexdigest()},
-                           {"alg": "SHA-256", "content": hashlib.sha256(data).hexdigest()}]}
-        root_refs.append(dist)
-        if not a.artifact_url:
-            unknowns.append("product: artifact not published yet; distribution URL points to the repository")
+        hashes = [{"alg": "SHA-512", "content": hashlib.sha512(data).hexdigest()},
+                  {"alg": "SHA-256", "content": hashlib.sha256(data).hexdigest()}]
+        root["hashes"] = hashes
+        if a.artifact_url:
+            root_refs.append({"type": "distribution", "url": a.artifact_url, "hashes": hashes})
+        else:
+            # No published location yet: record the hash on the component, never a substitute URL.
+            unknowns.append("product: artifact not published at a URL (--artifact-url); no distribution reference")
         archive = zipfile.is_zipfile(art) or art.name.endswith((".tar.gz", ".tgz", ".zip", ".whl"))
         root_props = [{"name": "bsi:component:filename", "value": art.name},
                       {"name": "bsi:component:executable", "value": "non-executable" if archive else "executable"},
@@ -202,13 +205,18 @@ def main():
         props = [p for p in comp.get("properties", []) if not p.get("name", "").startswith("bsi:component:")]
         if filename:
             is_zip = wheel is not None and zipfile.is_zipfile(wheel)
+            # Pure-Python wheels (tag "none-any") hold no compiled code; platform wheels do.
+            pure = filename.endswith("-none-any.whl")
+            if filename.endswith(".whl") and not pure:
+                unknowns.append(f"{name} {version}: platform wheel with compiled code; marked executable")
             props += [{"name": "bsi:component:filename", "value": filename},
-                      {"name": "bsi:component:executable", "value": "non-executable"},
+                      {"name": "bsi:component:executable", "value": "non-executable" if pure else "executable"},
                       {"name": "bsi:component:archive", "value": "archive" if is_zip or filename.endswith((".tar.gz", ".zip")) else "no archive"},
                       {"name": "bsi:component:structured", "value": "structured" if filename.endswith(".whl") else "unstructured"}]
         comp["properties"] = props
 
     deps = {root_ref: [ref_by_name[n] for n in top_level(a.requirements) if n in ref_by_name]}
+    marker_edges = []
     for (name, _), item in installs.items():
         if name not in ref_by_name:
             continue
@@ -216,6 +224,10 @@ def main():
         for req in item["metadata"].get("requires_dist", []):
             if "extra ==" in req:
                 continue
+            if ";" in req:
+                # Environment markers are not evaluated (standard library only); the edge is kept
+                # only when its target was resolved for this build.
+                marker_edges.append(f"{name} -> {req.split(';', 1)[0].strip()}")
             m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", req)
             if m and norm(m.group(1)) in ref_by_name:
                 needs.append(ref_by_name[norm(m.group(1))])
@@ -224,6 +236,9 @@ def main():
         deps.setdefault(ref, [])
     sbom["dependencies"] = [{"ref": r, "dependsOn": [x for x in d if x not in dropped]}
                             for r, d in deps.items() if r not in dropped]
+    kept = [e for e in marker_edges if norm(re.match(r"[A-Za-z0-9._-]+", e.split(" -> ")[1]).group(0)) in ref_by_name]
+    if kept:
+        unknowns.append("dependency edges with environment markers (not evaluated): " + ", ".join(kept))
     unknowns.append("all components: licences are as declared in package metadata; no concluded licence (needs human review)")
     unknowns.append("all components: no source code hash (BSI optional field)")
 
